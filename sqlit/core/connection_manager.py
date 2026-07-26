@@ -25,7 +25,17 @@ class ConnectionManager:
         self._services = services
 
     def populate_credentials(self, config: ConnectionConfig) -> ConnectionConfig:
-        """Populate missing credentials from the credentials service."""
+        """Populate missing credentials from keyring, then password_command.
+
+        Order matches ConnectionFlow: OS keyring first, then the configured
+        shell command (e.g. printenv, op read). password_command is required
+        for the TUI path, which always goes through ConnectionManager.
+        """
+        from sqlit.domains.connections.domain.password_command import (
+            PasswordCommandError,
+            run_password_command,
+        )
+
         endpoint = config.tcp_endpoint
         if endpoint and endpoint.password is not None and (not config.tunnel or config.tunnel.password is not None):
             return config
@@ -35,10 +45,23 @@ class ConnectionManager:
             password = service.get_password(config.name)
             if password is not None:
                 endpoint.password = password
+            elif endpoint.password_command:
+                try:
+                    endpoint.password = run_password_command(endpoint.password_command)
+                except PasswordCommandError:
+                    # Leave password unset so the UI can prompt instead of
+                    # connecting with a missing password (which used to look
+                    # like a generic "Login failed" for the SQL user).
+                    pass
         if config.tunnel and config.tunnel.password is None:
             ssh_password = service.get_ssh_password(config.name)
             if ssh_password is not None:
                 config.tunnel.password = ssh_password
+            elif config.tunnel.password_command:
+                try:
+                    config.tunnel.password = run_password_command(config.tunnel.password_command)
+                except PasswordCommandError:
+                    pass
         return config
 
     def connect(self, config: ConnectionConfig) -> Any:

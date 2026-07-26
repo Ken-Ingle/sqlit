@@ -224,12 +224,15 @@ class SQLServerAdapter(DatabaseAdapter):
         if attach_token and auth == AuthType.AD_DEFAULT:
             return base
 
+        # f"{None}" becomes the literal "None" — never put that in a conn string.
+        password = "" if endpoint.password is None else endpoint.password
+
         if auth == AuthType.WINDOWS:
             return base + "Trusted_Connection=yes;"
         elif auth == AuthType.SQL_SERVER:
-            return base + f"Authentication=SqlPassword;" f"UID={endpoint.username};PWD={endpoint.password};"
+            return base + f"Authentication=SqlPassword;" f"UID={endpoint.username};PWD={password};"
         elif auth == AuthType.AD_PASSWORD:
-            return base + f"Authentication=ActiveDirectoryPassword;" f"UID={endpoint.username};PWD={endpoint.password};"
+            return base + f"Authentication=ActiveDirectoryPassword;" f"UID={endpoint.username};PWD={password};"
         elif auth == AuthType.AD_INTERACTIVE:
             return base + f"Authentication=ActiveDirectoryInteractive;" f"UID={endpoint.username};"
         elif auth == AuthType.AD_INTEGRATED:

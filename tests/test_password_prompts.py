@@ -134,7 +134,13 @@ class TestNeedsDbPassword:
         assert not needs_db_password(config)
 
 
-    def test_password_command_set_does_not_need_prompt(self) -> None:
+    def test_password_command_alone_still_needs_prompt_until_resolved(self) -> None:
+        """password_command is resolved during populate; until then password is missing.
+
+        After a successful populate the password is set and needs_db_password
+        returns False. If the command fails, we still want a prompt rather
+        than a silent login with no password.
+        """
         config = ConnectionConfig(
             name="test",
             db_type="postgresql",
@@ -143,7 +149,18 @@ class TestNeedsDbPassword:
             password=None,
             password_command="echo secret",
         )
-        assert not needs_db_password(config)
+        assert needs_db_password(config)
+
+        # Once populated, no prompt.
+        config2 = ConnectionConfig(
+            name="test",
+            db_type="postgresql",
+            server="localhost",
+            username="user",
+            password="secret",
+            password_command="echo secret",
+        )
+        assert not needs_db_password(config2)
 
     def test_no_password_no_command_needs_prompt(self) -> None:
         config = ConnectionConfig(
@@ -225,7 +242,7 @@ class TestNeedsSshPassword:
         assert not needs_ssh_password(config)
 
 
-    def test_ssh_password_command_set_does_not_need_prompt(self) -> None:
+    def test_ssh_password_command_alone_still_needs_prompt_until_resolved(self) -> None:
         config = ConnectionConfig(
             name="test",
             db_type="postgresql",
@@ -237,7 +254,20 @@ class TestNeedsSshPassword:
             ssh_password=None,
             ssh_password_command="echo sshpw",
         )
-        assert not needs_ssh_password(config)
+        assert needs_ssh_password(config)
+
+        resolved = ConnectionConfig(
+            name="test",
+            db_type="postgresql",
+            server="localhost",
+            ssh_enabled=True,
+            ssh_auth_type="password",
+            ssh_host="bastion",
+            ssh_username="user",
+            ssh_password="sshpw",
+            ssh_password_command="echo sshpw",
+        )
+        assert not needs_ssh_password(resolved)
 
     def test_ssh_no_password_no_command_needs_prompt(self) -> None:
         config = ConnectionConfig(
