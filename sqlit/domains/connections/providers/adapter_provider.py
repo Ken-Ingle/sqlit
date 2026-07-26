@@ -73,17 +73,9 @@ def _default_display_info(config: ConnectionConfig) -> str:
     return config.name
 
 
-def build_adapter_provider(spec: ProviderSpec, schema: ConnectionSchema, adapter: Any) -> DatabaseProvider:
-    url_schemes = spec.url_schemes
-
-    driver = DriverDescriptor(
-        driver_name=getattr(adapter, "name", spec.display_name),
-        import_names=tuple(getattr(adapter, "driver_import_names", ())),
-        extra_name=getattr(adapter, "install_extra", None),
-        package_name=getattr(adapter, "install_package", None),
-    )
-
-    capabilities = SchemaCapabilities(
+def _capabilities_from_adapter(adapter: Any) -> SchemaCapabilities:
+    """Snapshot adapter capability properties into a SchemaCapabilities value."""
+    return SchemaCapabilities(
         supports_multiple_databases=bool(getattr(adapter, "supports_multiple_databases", False)),
         supports_cross_database_queries=bool(getattr(adapter, "supports_cross_database_queries", False)),
         supports_stored_procedures=bool(getattr(adapter, "supports_stored_procedures", False)),
@@ -92,6 +84,17 @@ def build_adapter_provider(spec: ProviderSpec, schema: ConnectionSchema, adapter
         supports_sequences=bool(getattr(adapter, "supports_sequences", False)),
         default_schema=str(getattr(adapter, "default_schema", "")),
         system_databases=frozenset(getattr(adapter, "system_databases", frozenset())),
+    )
+
+
+def build_adapter_provider(spec: ProviderSpec, schema: ConnectionSchema, adapter: Any) -> DatabaseProvider:
+    url_schemes = spec.url_schemes
+
+    driver = DriverDescriptor(
+        driver_name=getattr(adapter, "name", spec.display_name),
+        import_names=tuple(getattr(adapter, "driver_import_names", ())),
+        extra_name=getattr(adapter, "install_extra", None),
+        package_name=getattr(adapter, "install_package", None),
     )
 
     def display_info(config: ConnectionConfig) -> str:
@@ -105,11 +108,6 @@ def build_adapter_provider(spec: ProviderSpec, schema: ConnectionSchema, adapter
             return override(config, database)
         return config
 
-    def post_connect(conn: Any, config: Any) -> None:
-        hook = getattr(adapter, "detect_capabilities", None)
-        if callable(hook):
-            hook(conn, config)
-
     def post_connect_warnings(config: Any) -> list[str]:
         getter = getattr(adapter, "get_post_connect_warnings", None)
         if callable(getter):
@@ -122,10 +120,12 @@ def build_adapter_provider(spec: ProviderSpec, schema: ConnectionSchema, adapter
             return getter(config)
         return None
 
-    return DatabaseProvider(
+    # Built first so post_connect can refresh capabilities after runtime detection
+    # (e.g. Azure SQL sets supports_cross_database_queries=False via EngineEdition).
+    provider = DatabaseProvider(
         metadata=_build_metadata(spec, url_schemes),
         schema=schema,
-        capabilities=capabilities,
+        capabilities=_capabilities_from_adapter(adapter),
         driver=driver,
         connection_factory=adapter,
         query_executor=adapter,
@@ -136,7 +136,16 @@ def build_adapter_provider(spec: ProviderSpec, schema: ConnectionSchema, adapter
         explorer_nodes=DefaultExplorerNodeProvider(),
         display_info=display_info,
         apply_database_override=apply_database_override,
-        post_connect=post_connect,
+        post_connect=lambda _conn, _config: None,
         post_connect_warnings=post_connect_warnings,
         get_auth_type=get_auth_type,
     )
+
+    def post_connect(conn: Any, config: Any) -> None:
+        hook = getattr(adapter, "detect_capabilities", None)
+        if callable(hook):
+            hook(conn, config)
+        provider.capabilities = _capabilities_from_adapter(adapter)
+
+    provider.post_connect = post_connect
+    return provider

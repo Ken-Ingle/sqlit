@@ -46,11 +46,16 @@ class TestMSSQLAdapterNoCrossDatabaseReferences:
 
     @pytest.fixture
     def mock_conn(self):
-        """Create a mock connection with cursor."""
+        """Create a mock connection with cursor.
+
+        Default DB_NAME() is 'master' so USE still runs when tests pass a
+        different target database (e.g. TestDB).
+        """
         conn = MagicMock()
         cursor = MagicMock()
         conn.cursor.return_value = cursor
         cursor.fetchall.return_value = []
+        cursor.fetchone.return_value = ("master",)
         return conn
 
     def _get_executed_sql(self, mock_conn) -> list[str]:
@@ -74,12 +79,15 @@ class TestMSSQLAdapterNoCrossDatabaseReferences:
                 )
 
     def _assert_uses_database_context(self, sql_statements: list[str], database: str):
-        """Assert USE [database] is called before other queries."""
-        assert len(sql_statements) >= 1, "Expected at least one SQL statement"
-        use_stmt = sql_statements[0]
-        assert use_stmt == f"USE [{database}]", (
-            f"Expected first statement to be 'USE [{database}]', got: {use_stmt}"
+        """Assert USE [database] is called before metadata queries."""
+        assert "SELECT DB_NAME()" in sql_statements, (
+            "Expected DB_NAME() check before USE"
         )
+        assert f"USE [{database}]" in sql_statements, (
+            f"Expected 'USE [{database}]' in statements, got: {sql_statements}"
+        )
+        use_idx = sql_statements.index(f"USE [{database}]")
+        assert use_idx >= 1, "USE should follow DB_NAME() check"
 
     def test_get_tables_uses_context_switch(self, adapter, mock_conn):
         """Test get_tables uses USE instead of cross-database reference."""
@@ -186,6 +194,147 @@ class TestMSSQLAdapterNoCrossDatabaseReferences:
             "Should not call USE when database is None"
         )
 
+    def test_skips_use_when_already_on_target_database(self, adapter, mock_conn):
+        """Azure SQL forbids USE entirely; skip when already connected to the DB."""
+        cursor = mock_conn.cursor.return_value
+        cursor.fetchone.return_value = ("TestDB",)
+        cursor.fetchall.return_value = [("dbo", "Users")]
+
+        result = adapter.get_tables(mock_conn, database="TestDB")
+
+        assert result == [("dbo", "Users")]
+        sql_statements = self._get_executed_sql(mock_conn)
+        assert sql_statements[0] == "SELECT DB_NAME()"
+        assert not any(s.startswith("USE") for s in sql_statements)
+
+    def test_azure_use_failure_reconnects_to_target_database(self, adapter, mock_conn):
+        """When USE fails with the Azure SQL error, open a new connection."""
+        from sqlit.domains.connections.domain.config import ConnectionConfig, TcpEndpoint
+
+        cursor = mock_conn.cursor.return_value
+
+        def execute_side_effect(sql, *args, **kwargs):
+            if isinstance(sql, str) and sql.startswith("USE "):
+                raise Exception(
+                    "Syntax error or access violation; DDBC Error: USE statement "
+                    "is not supported to switch between databases."
+                )
+            if isinstance(sql, str) and "DB_NAME" in sql:
+                return None
+            return None
+
+        cursor.execute.side_effect = execute_side_effect
+        cursor.fetchone.return_value = ("master",)
+        cursor.fetchall.return_value = []
+
+        config = ConnectionConfig(
+            name="t",
+            db_type="mssql",
+            endpoint=TcpEndpoint(host="example.database.windows.net", port="1433", database="master"),
+            options={"auth_type": "sql"},
+        )
+        mock_conn._sqlit_config = config
+
+        new_conn = MagicMock()
+        new_cursor = MagicMock()
+        new_conn.cursor.return_value = new_cursor
+        new_cursor.fetchall.return_value = [("dbo", "Users")]
+
+        with patch.object(adapter, "connect", return_value=new_conn) as connect_mock:
+            result = adapter.get_tables(mock_conn, database="TestDB")
+
+        assert result == [("dbo", "Users")]
+        connect_mock.assert_called_once()
+        override = connect_mock.call_args[0][0]
+        assert override.tcp_endpoint is not None
+        assert override.tcp_endpoint.database == "TestDB"
+        # Temp connection kept alive on the cursor
+        assert getattr(new_cursor, "_sqlit_temp_conn", None) is new_conn
+
+    def test_azure_use_failure_without_config_reraises(self, adapter, mock_conn):
+        """Without stored config, the original USE error is re-raised."""
+        cursor = mock_conn.cursor.return_value
+        cursor.fetchone.return_value = ("master",)
+
+        def execute_side_effect(sql, *args, **kwargs):
+            if isinstance(sql, str) and sql.startswith("USE "):
+                raise Exception(
+                    "USE statement is not supported to switch between databases."
+                )
+            return None
+
+        cursor.execute.side_effect = execute_side_effect
+
+        with pytest.raises(Exception, match="USE statement is not supported"):
+            adapter.get_tables(mock_conn, database="TestDB")
+
+
+class TestMSSQLAdapterDetectCapabilities:
+    """Runtime capability detection for Azure SQL variants."""
+
+    @pytest.fixture
+    def mock_mssql(self):
+        mock = MagicMock()
+        with patch.dict("sys.modules", {"mssql_python": mock}):
+            yield mock
+
+    @pytest.fixture
+    def adapter(self, mock_mssql):
+        from sqlit.domains.connections.providers.mssql.adapter import SQLServerAdapter
+        return SQLServerAdapter()
+
+    def test_azure_sql_disables_cross_database_queries(self, adapter):
+        from sqlit.domains.connections.domain.config import ConnectionConfig, TcpEndpoint
+        from sqlit.domains.connections.providers.adapter_provider import (
+            build_adapter_provider,
+        )
+        from sqlit.domains.connections.providers.mssql.provider import SPEC
+        from sqlit.domains.connections.providers.mssql.schema import SCHEMA
+
+        mock_conn = MagicMock()
+        cursor = MagicMock()
+        mock_conn.cursor.return_value = cursor
+        cursor.fetchone.return_value = (5,)  # Azure SQL Database
+
+        config = ConnectionConfig(
+            name="t",
+            db_type="mssql",
+            endpoint=TcpEndpoint(host="example.database.windows.net", port="1433", database="mydb"),
+        )
+
+        provider = build_adapter_provider(SPEC, SCHEMA, adapter)
+        assert provider.capabilities.supports_cross_database_queries is True
+
+        provider.post_connect(mock_conn, config)
+
+        assert adapter.supports_cross_database_queries is False
+        assert provider.capabilities.supports_cross_database_queries is False
+
+    def test_regular_sql_server_keeps_cross_database_queries(self, adapter):
+        from sqlit.domains.connections.domain.config import ConnectionConfig, TcpEndpoint
+        from sqlit.domains.connections.providers.adapter_provider import (
+            build_adapter_provider,
+        )
+        from sqlit.domains.connections.providers.mssql.provider import SPEC
+        from sqlit.domains.connections.providers.mssql.schema import SCHEMA
+
+        mock_conn = MagicMock()
+        cursor = MagicMock()
+        mock_conn.cursor.return_value = cursor
+        cursor.fetchone.return_value = (3,)  # Enterprise / regular
+
+        config = ConnectionConfig(
+            name="t",
+            db_type="mssql",
+            endpoint=TcpEndpoint(host="localhost", port="1433", database="mydb"),
+        )
+
+        provider = build_adapter_provider(SPEC, SCHEMA, adapter)
+        provider.post_connect(mock_conn, config)
+
+        assert adapter.supports_cross_database_queries is True
+        assert provider.capabilities.supports_cross_database_queries is True
+
 
 class TestMSSQLAdapterQueries:
     """Test MSSQL adapter query correctness."""
@@ -206,6 +355,7 @@ class TestMSSQLAdapterQueries:
         mock_conn = MagicMock()
         cursor = MagicMock()
         mock_conn.cursor.return_value = cursor
+        cursor.fetchone.return_value = ("master",)
         cursor.fetchall.return_value = [("dbo", "Users"), ("dbo", "Orders")]
 
         result = adapter.get_tables(mock_conn, database="TestDB")
@@ -221,6 +371,7 @@ class TestMSSQLAdapterQueries:
         mock_conn = MagicMock()
         cursor = MagicMock()
         mock_conn.cursor.return_value = cursor
+        cursor.fetchone.return_value = ("master",)
 
         # First call returns PK columns, second returns all columns
         cursor.fetchall.side_effect = [

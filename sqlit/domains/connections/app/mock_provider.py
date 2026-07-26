@@ -6,10 +6,13 @@ from collections.abc import Iterable
 from typing import Any, cast
 
 from sqlit.domains.connections.domain.config import ConnectionConfig
-from sqlit.domains.connections.providers.adapter_provider import AdapterConfigValidator
+from sqlit.domains.connections.providers.adapter_provider import (
+    AdapterConfigValidator,
+    _capabilities_from_adapter,
+)
 from sqlit.domains.connections.providers.catalog import get_provider, get_provider_schema, get_provider_spec
 from sqlit.domains.connections.providers.explorer_nodes import DefaultExplorerNodeProvider
-from sqlit.domains.connections.providers.model import DatabaseProvider, ProviderMetadata, SchemaCapabilities
+from sqlit.domains.connections.providers.model import DatabaseProvider, ProviderMetadata
 from sqlit.domains.connections.providers.schema_helpers import ConnectionSchema
 
 from .mock_adapter_core import MockDatabaseAdapter
@@ -85,27 +88,11 @@ def build_mock_provider(db_type: str, adapter: MockDatabaseAdapter) -> DatabaseP
 
         display_info = _display_info
 
-    capabilities = SchemaCapabilities(
-        supports_multiple_databases=bool(getattr(adapter, "supports_multiple_databases", False)),
-        supports_cross_database_queries=bool(getattr(adapter, "supports_cross_database_queries", False)),
-        supports_stored_procedures=bool(getattr(adapter, "supports_stored_procedures", False)),
-        supports_indexes=bool(getattr(adapter, "supports_indexes", False)),
-        supports_triggers=bool(getattr(adapter, "supports_triggers", False)),
-        supports_sequences=bool(getattr(adapter, "supports_sequences", False)),
-        default_schema=str(getattr(adapter, "default_schema", "")),
-        system_databases=frozenset(getattr(adapter, "system_databases", frozenset())),
-    )
-
     def apply_database_override(config: ConnectionConfig, database: str | None) -> ConnectionConfig:
         override = getattr(adapter, "apply_database_override", None)
         if callable(override) and database:
             return cast(ConnectionConfig, override(config, database))
         return config
-
-    def post_connect(conn: Any, config: ConnectionConfig) -> None:
-        hook = getattr(adapter, "detect_capabilities", None)
-        if callable(hook):
-            hook(conn, config)
 
     def post_connect_warnings(config: ConnectionConfig) -> list[str]:
         getter = getattr(adapter, "get_post_connect_warnings", None)
@@ -119,10 +106,10 @@ def build_mock_provider(db_type: str, adapter: MockDatabaseAdapter) -> DatabaseP
             return getter(config)
         return None
 
-    return DatabaseProvider(
+    provider = DatabaseProvider(
         metadata=metadata,
         schema=schema,
-        capabilities=capabilities,
+        capabilities=_capabilities_from_adapter(adapter),
         driver=driver,
         connection_factory=adapter,
         query_executor=adapter,
@@ -133,7 +120,16 @@ def build_mock_provider(db_type: str, adapter: MockDatabaseAdapter) -> DatabaseP
         explorer_nodes=DefaultExplorerNodeProvider(),
         display_info=display_info,
         apply_database_override=apply_database_override,
-        post_connect=post_connect,
+        post_connect=lambda _conn, _config: None,
         post_connect_warnings=post_connect_warnings,
         get_auth_type=get_auth_type,
     )
+
+    def post_connect(conn: Any, config: ConnectionConfig) -> None:
+        hook = getattr(adapter, "detect_capabilities", None)
+        if callable(hook):
+            hook(conn, config)
+        provider.capabilities = _capabilities_from_adapter(adapter)
+
+    provider.post_connect = post_connect
+    return provider

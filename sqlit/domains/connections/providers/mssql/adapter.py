@@ -263,6 +263,9 @@ class SQLServerAdapter(DatabaseAdapter):
         conn = mssql_python.connect(conn_str, attrs_before=attrs_before)
         # Enable autocommit to allow DDL statements like CREATE DATABASE
         conn.autocommit = True
+        # Used by _get_cursor_for_database when Azure SQL rejects USE and we
+        # need a fresh connection pointed at a different DATABASE=.
+        conn._sqlit_config = config
         return conn
 
     def _preflight_azure_credentials(self, config: ConnectionConfig) -> str | None:
@@ -330,11 +333,55 @@ class SQLServerAdapter(DatabaseAdapter):
         return [row[0] for row in cursor.fetchall()]
 
     def _get_cursor_for_database(self, conn: Any, database: str | None) -> Any:
-        """Get a cursor for the specified database using USE statement."""
+        """Get a cursor for the specified database.
+
+        Regular SQL Server: switch context with USE [database].
+        Azure SQL Database: USE is not supported (even for the current DB), so
+        skip when already connected to the target, otherwise open a temporary
+        connection with DATABASE set to the target.
+        """
         cursor = conn.cursor()
-        if database:
+        if not database:
+            return cursor
+
+        # Azure SQL rejects USE entirely — including USE of the current DB.
+        try:
+            cursor.execute("SELECT DB_NAME()")
+            row = cursor.fetchone()
+            current = row[0] if row else None
+            if current is not None and str(current).lower() == database.lower():
+                return cursor
+        except Exception:
+            pass
+
+        try:
             cursor.execute(f"USE [{database}]")
-        return cursor
+            return cursor
+        except Exception as exc:
+            error_msg = str(exc).lower()
+            if (
+                "use statement is not supported" not in error_msg
+                and "switch between databases" not in error_msg
+            ):
+                raise
+
+            # Azure SQL: open a temporary connection to the target database.
+            from sqlit.domains.connections.domain.config import ConnectionConfig
+
+            config = getattr(conn, "_sqlit_config", None)
+            # Real connections get this set in connect(); MagicMock auto-attrs don't count.
+            if not isinstance(config, ConnectionConfig):
+                raise
+
+            new_config = self.apply_database_override(config, database)
+            try:
+                new_conn = self.connect(new_config)
+                new_cursor = new_conn.cursor()
+                # Keep the temp connection alive for the duration of the cursor.
+                new_cursor._sqlit_temp_conn = new_conn
+                return new_cursor
+            except Exception:
+                raise exc from None
 
     def get_tables(self, conn: Any, database: str | None = None) -> list[TableInfo]:
         """Get list of tables with schema from SQL Server."""
